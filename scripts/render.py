@@ -82,6 +82,34 @@ class Grid:
         return self.time(base + beats)
 
 
+# ── 加速（2026-12-12）：视频优先用显卡压，用不了自动退回 CPU（libx264），画质一样 ──
+# 环境变量 RENDER_ENC=libx264（或 h264_nvenc / h264_amf / h264_qsv / h264_videotoolbox）指定编码器，不自动试
+def enc_args(enc, crf, preset="medium", cap=None):
+    """同一个画质档（crf）在各编码器上的参数。实测（1080×1920，SSIM/PSNR）：nvenc -cq N 画质 ≥ libx264 -crf N；amf 要 qp = N-2 才追平。
+    cap = 码率上限（比如 "16M"），不给就不限"""
+    q = int(crf); buf = f"{2 * int(cap[:-1])}M" if cap else None
+    if enc == "h264_nvenc":
+        return ["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(q), "-b:v", "0", "-maxrate", cap or "200M", "-bufsize", buf or "400M", "-bf", "3", "-profile:v", "high"]
+    if enc == "h264_amf": return ["-c:v", enc, "-quality", "quality", "-rc", "cqp", "-qp_i", str(q - 2), "-qp_p", str(q - 2), "-qp_b", str(q - 2)]
+    if enc == "h264_qsv": return ["-c:v", enc, "-preset", "veryslow", "-global_quality", str(q - 2)]
+    if enc == "h264_videotoolbox": return ["-c:v", enc, "-q:v", str(round(100 - 2 * q)), "-allow_sw", "0"]
+    return ["-c:v", "libx264", "-preset", preset, "-crf", str(q)] + (["-maxrate", cap, "-bufsize", buf] if cap else [])
+
+
+def pick_encoder(ff="ffmpeg"):
+    """按 N卡 → A卡 → Intel核显 → Mac → CPU 的顺序，真的拿每个编码器压 8 帧试，压得出来才用（只看 ffmpeg -encoders 不可靠）。
+    结果写进环境变量，子进程继承：每段编码器一样，才能无损拼接"""
+    if os.environ.get("RENDER_ENC"): return os.environ["RENDER_ENC"]
+    order = ["h264_nvenc", "h264_amf", "h264_qsv"] + (["h264_videotoolbox"] if sys.platform == "darwin" else [])
+    def ok(e):
+        try:
+            return subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=30", "-frames:v", "8", *enc_args(e, 18),
+                                   "-pix_fmt", "yuv420p", "-f", "null", "-"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0
+        except Exception: return False
+    os.environ["RENDER_ENC"] = next((e for e in order if ok(e)), "libx264")
+    return os.environ["RENDER_ENC"]
+
+
 def music_pieces(m, beats, dur=None):
     """The song stretches on the timeline: [dict(a, b, t0, xfade)] (song seconds a..b placed at timeline t0; a=None
     is a rest) and the beat grid in timeline seconds. "segments" strings stretches together; without it the song
@@ -890,8 +918,8 @@ def render(edl_path, out=None, preview=False, t_from=None, t_to=None, stills=Non
         print(f"audio mixed in {time.time() - t_a:.1f}s")
         ss = frame_range.start / fps
         # crf 18 looks the same as 16 here; the cap keeps grain and fast cuts from blowing the bitrate up
-        vcodec = ["-c:v", "libx264", "-preset", "veryfast" if preview else "medium", "-crf", "23" if preview else "18",
-                  "-maxrate", "16M", "-bufsize", "32M", "-pix_fmt", "yuv420p"]
+        codec = pick_encoder(FFMPEG); print(f"编码器 {codec}")
+        vcodec = enc_args(codec, 23 if preview else 18, "veryfast" if preview else "medium", cap="16M") + ["-pix_fmt", "yuv420p"]
         cmd = [FFMPEG, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", f"{fps}", "-i", "-",
                "-ss", f"{ss:.3f}", "-i", tmp_wav, "-map", "0:v", "-map", "1:a"] + vcodec + \
               ["-c:a", "aac", "-b:a", "256k", "-shortest", "-movflags", "+faststart", str(out)]
